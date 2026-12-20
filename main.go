@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"podcastdownload/internal/config"
 	"podcastdownload/internal/podcast"
 
 	"github.com/bogem/id3v2"
@@ -29,6 +31,9 @@ import (
 
 // Global program reference for sending messages from goroutines
 var program *tea.Program
+
+// Running downloads and conversions, so that quitting can wait for their cleanup
+var running sync.WaitGroup
 
 // Styles
 var (
@@ -73,6 +78,7 @@ type PodcastInfo struct {
 	FeedURL    string
 	ArtworkURL string
 	ID         string
+	GUID       string // podcast UUID, see podcast.GUID
 }
 
 // SearchResult holds a podcast from search results
@@ -141,6 +147,8 @@ const (
 	statePreviewPodcast
 	stateSelecting
 	statePreviewEpisode
+	stateConvertPrompt
+	stateSettings
 	stateDownloading
 	stateDone
 	stateError
@@ -171,7 +179,24 @@ type model struct {
 	searchProvider SearchProvider
 	downloadCtx    context.Context
 	cancelDownload context.CancelFunc
-	downloadGen    int // bumped on cancel so late messages from that run are ignored
+	downloadGen    int // bumped on cancel bumped on cancel so late messages from that run are ignored
+
+	cfg          config.Config   // defaults for all podcasts
+	podcasts     config.Podcasts // settings of podcasts that differ
+	configPath   string
+	podcastsPath string
+	ffmpeg       string // path to ffmpeg, empty if not installed
+	forceConvert bool   // --mp3: convert without asking
+	convertRun   bool   // converting was chosen for the current downloads
+	converting   bool   // the current episode is downloaded and being converted
+	saveError    string
+
+	// Settings screen: edits are kept apart until saved
+	settingsAll      config.MP3
+	settingsPodcasts config.Podcasts
+	settingsForAll   bool // editing the settings for all podcasts
+	settingsCursor   int
+	settingsReturn   state // screen to go back to
 }
 
 // Messages
@@ -219,6 +244,7 @@ func initialModel(input string, baseDir string, provider SearchProvider) model {
 		windowHeight:   24,
 		baseDir:        baseDir,
 		searchProvider: provider,
+		cfg:            config.Default(),
 	}
 
 	if isID {
@@ -286,6 +312,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.String() == "ctrl+c" || msg.String() == "q" {
 				return m, tea.Quit
 			}
+		case stateConvertPrompt:
+			return m.handleConvertPromptKeys(msg)
+		case stateSettings:
+			return m.handleSettingsKeys(msg)
 		case stateDownloading:
 			if msg.String() == "esc" || msg.String() == "b" {
 				// Stop the download and go back to episode selection
@@ -364,6 +394,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd := m.progress.SetPercent(m.percent)
 		return m, cmd
 
+	case convertProgressMsg:
+		m.converting = true
+		m.percent = float64(msg)
+		cmd := m.progress.SetPercent(m.percent)
+		return m, cmd
+
 	case progress.FrameMsg:
 		progressModel, cmd := m.progress.Update(msg)
 		m.progress = progressModel.(progress.Model)
@@ -379,6 +415,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.downloaded = append(m.downloaded, msg.filename)
 		m.downloadIndex++
 		m.percent = 0
+		m.converting = false
 		if m.downloadIndex < m.downloadTotal {
 			return m, m.downloadNextCmd()
 		}
@@ -427,13 +464,16 @@ func (m model) handleSearchResultsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.state = statePreviewPodcast
 			return m, nil
 		}
+
+	case "s":
+		return m.openSettings(), nil
 	}
 
 	return m, nil
 }
 
 func (m model) handleSelectionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	visibleItems := m.windowHeight - 12
+	visibleItems := m.windowHeight - 15
 	if visibleItems < 5 {
 		visibleItems = 5
 	}
@@ -501,21 +541,8 @@ func (m model) handleSelectionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "enter":
-		selected := m.getSelectedEpisodes()
-		if len(selected) > 0 {
-			m.state = stateDownloading
-			m.downloadTotal = len(selected)
-			m.downloadIndex = 0
-			m.downloadCtx, m.cancelDownload = context.WithCancel(context.Background())
-			podcastFolder := podcast.SanitizeFilename(m.podcastInfo.Name)
-			m.outputDir = filepath.Join(m.baseDir, podcastFolder)
-			if err := os.MkdirAll(m.outputDir, 0755); err != nil {
-				m.cancelDownload()
-				m.state = stateError
-				m.errorMsg = fmt.Sprintf("Could not create output folder: %v", err)
-				return m, nil
-			}
-			return m, func() tea.Msg { return startDownloadMsg{} }
+		if len(m.getSelectedEpisodes()) > 0 {
+			return m.confirmDownload()
 		}
 
 	case "v":
@@ -523,6 +550,15 @@ func (m model) handleSelectionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.state = statePreviewEpisode
 			return m, nil
 		}
+
+	case "c":
+		return m.toggleConvert(), nil
+
+	case "f":
+		return m.toggleFiles(), nil
+
+	case "s":
+		return m.openSettings(), nil
 	}
 
 	return m, nil
@@ -544,33 +580,30 @@ func (m model) downloadNextCmd() tea.Cmd {
 		return nil
 	}
 
-	ep := selected[m.downloadIndex]
-	currentFile := podcast.EpisodeFilename(ep.PubDate, ep.Title, episodeExt(ep))
-	outputDir := m.outputDir
-	podcastInfo := m.podcastInfo
+	job := m.job(selected[m.downloadIndex])
 	ctx := m.downloadCtx
 	gen := m.downloadGen
 
-	return func() tea.Msg {
-		filePath := filepath.Join(outputDir, currentFile)
+	// Progress callbacks send to the program, unless the user has moved on
+	report := func(msg tea.Msg) {
+		if program != nil && ctx.Err() == nil {
+			program.Send(msg)
+		}
+	}
 
-		// Download with progress callback that sends to program
-		err := podcast.DownloadFile(ctx, filePath, ep.AudioURL, func(percent float64) {
-			if program != nil && ctx.Err() == nil {
-				program.Send(downloadProgressMsg(percent))
-			}
-		})
+	return func() tea.Msg {
+		running.Add(1)
+		defer running.Done()
+		path, err := job.run(ctx,
+			func(percent float64) { report(downloadProgressMsg(percent)) },
+			func(percent float64) { report(convertProgressMsg(percent)) })
 		if ctx.Err() != nil {
 			return nil // Cancelled: the user has already moved on
 		}
 		if err != nil {
 			return errorMsg{err: err}
 		}
-
-		// Add ID3 tags
-		addID3Tags(filePath, ep, podcastInfo)
-
-		return downloadCompleteMsg{filename: filePath, gen: gen}
+		return downloadCompleteMsg{filename: path, gen: gen}
 	}
 }
 
@@ -586,6 +619,10 @@ func (m model) View() string {
 		return m.viewSelecting()
 	case statePreviewEpisode:
 		return m.viewPreviewEpisode()
+	case stateConvertPrompt:
+		return m.viewConvertPrompt()
+	case stateSettings:
+		return m.viewSettings()
 	case stateDownloading:
 		return m.viewDownloading()
 	case stateDone:
@@ -657,7 +694,7 @@ func (m model) viewSearchResults() string {
 	}
 
 	// Help
-	b.WriteString(helpStyle.Render("\n\n  ↑/↓ navigate • enter select • v preview • q quit"))
+	b.WriteString(helpStyle.Render("\n\n  ↑/↓ navigate • enter select • v preview • s settings • q quit"))
 
 	return b.String()
 }
@@ -703,7 +740,7 @@ func (m model) viewSelecting() string {
 	b.WriteString("\n\n")
 
 	// Calculate visible items
-	visibleItems := m.windowHeight - 12
+	visibleItems := m.windowHeight - 15
 	if visibleItems < 5 {
 		visibleItems = 5
 	}
@@ -768,9 +805,10 @@ func (m model) viewSelecting() string {
 		}
 	}
 	b.WriteString(dimStyle.Render(fmt.Sprintf("  •  %d selected", selectedCount)))
+	b.WriteString("\n\n" + m.viewToggles())
 
 	// Help
-	b.WriteString(helpStyle.Render("\n\n  ↑/↓ navigate • space select • a toggle all • v preview • enter download • esc/b back • q quit"))
+	b.WriteString(helpStyle.Render("\n\n  ↑/↓ navigate • space select • a toggle all • v preview • s settings • enter download • esc/b back • q quit"))
 
 	return b.String()
 }
@@ -834,15 +872,18 @@ func (m model) viewDownloading() string {
 	var b strings.Builder
 
 	b.WriteString("\n")
-	b.WriteString(titleStyle.Render("Downloading..."))
+	if m.converting {
+		b.WriteString(titleStyle.Render("Converting to MP3..."))
+	} else {
+		b.WriteString(titleStyle.Render("Downloading..."))
+	}
 	b.WriteString("\n\n")
 
 	// Get current episode name
 	currentFile := ""
 	selected := m.getSelectedEpisodes()
 	if m.downloadIndex < len(selected) {
-		ep := selected[m.downloadIndex]
-		currentFile = podcast.EpisodeFilename(ep.PubDate, ep.Title, episodeExt(ep))
+		currentFile = m.job(selected[m.downloadIndex]).filename()
 	}
 
 	b.WriteString(fmt.Sprintf("  Episode %d of %d\n", m.downloadIndex+1, m.downloadTotal))
@@ -931,6 +972,7 @@ func loadPodcast(podcastID string) tea.Cmd {
 		if err != nil {
 			return errorMsg{err: fmt.Errorf("failed to parse RSS feed: %w", err)}
 		}
+		info.GUID = podcast.GUID(feed, info.FeedURL)
 
 		var episodes []Episode
 		for i, item := range feed.Items {
@@ -1294,6 +1336,7 @@ func loadPodcastFromFeed(feedURL, name, artist, artworkURL string) tea.Cmd {
 		if err != nil {
 			return errorMsg{err: fmt.Errorf("failed to parse RSS feed: %w", err)}
 		}
+		info.GUID = podcast.GUID(feed, info.FeedURL)
 
 		// Use feed title/author if not provided
 		if info.Name == "" && feed.Title != "" {
@@ -1357,6 +1400,7 @@ func main() {
 	// Define flags
 	baseDir := flag.String("o", ".", "Base directory where the podcast folder will be created")
 	indexFlag := flag.String("index", "apple", "Search provider: 'apple' (default) or 'podcastindex'")
+	mp3Flag := flag.Bool("mp3", false, "Convert downloads to MP3 without asking (requires ffmpeg)")
 
 	// Custom usage message
 	flag.Usage = func() {
@@ -1367,6 +1411,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  podcastdownload -o ~/Music \"the daily\"")
 		fmt.Fprintln(os.Stderr, "  podcastdownload 1200361736")
 		fmt.Fprintln(os.Stderr, "  podcastdownload --index podcastindex \"france inter\"")
+		fmt.Fprintln(os.Stderr, "  podcastdownload --mp3 \"esprit public\"")
 		fmt.Fprintln(os.Stderr, "\nPodcast Index:")
 		fmt.Fprintln(os.Stderr, "  To use Podcast Index, set these environment variables:")
 		fmt.Fprintln(os.Stderr, "    PODCASTINDEX_API_KEY=your_key")
@@ -1392,9 +1437,34 @@ func main() {
 	// Join remaining arguments to form the search query
 	input := strings.Join(flag.Args(), " ")
 
-	// Pass the baseDir and provider to initialModel
-	program = tea.NewProgram(initialModel(input, *baseDir, provider), tea.WithAltScreen())
-	if _, err := program.Run(); err != nil {
+	m := initialModel(input, *baseDir, provider)
+	m.forceConvert = *mp3Flag
+	m.configPath, err = config.Path()
+	if err == nil {
+		m.cfg, err = config.Load(m.configPath)
+	}
+	if err == nil {
+		m.podcastsPath = filepath.Join(filepath.Dir(m.configPath), "podcasts.toml")
+		m.podcasts, err = config.LoadPodcasts(m.podcastsPath)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error reading settings: %v\n", err)
+		os.Exit(1)
+	}
+	m.ffmpeg, err = exec.LookPath("ffmpeg")
+	if err != nil && *mp3Flag {
+		fmt.Fprintln(os.Stderr, "Error: --mp3 needs ffmpeg, which was not found on your PATH")
+		os.Exit(1)
+	}
+
+	program = tea.NewProgram(m, tea.WithAltScreen())
+	final, err := program.Run()
+	if fm, ok := final.(model); ok && fm.cancelDownload != nil {
+		// Stop ffmpeg and remove unfinished files before exiting
+		fm.cancelDownload()
+		running.Wait()
+	}
+	if err != nil {
 		fmt.Printf("Error: %v\n", err)
 		os.Exit(1)
 	}

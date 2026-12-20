@@ -1,6 +1,6 @@
 # Build the TUI podcast downloader
 build:
-    go build -o podcastdownload main.go
+    go build -o podcastdownload .
 
 # Build the GUI podcast downloader
 build-gui:

@@ -19,6 +19,7 @@
 - **Preview metadata**: View detailed podcast/episode metadata before downloading
 - **Back navigation**: Navigate back through screens without restarting
 - **Batch downloads**: Select multiple episodes at once with visual progress tracking
+- **MP3 conversion**: Optionally converts other formats (e.g. Radio France's M4A) to MP3 for simple players, using ffmpeg
 - **ID3 tagging**: Automatically writes ID3v2 tags (title, artist, album)
 - **Smart file naming**: Episodes are saved with their publish date, so names stay stable and sort chronologically
 - **Resume support**: Skips already downloaded files
@@ -27,6 +28,7 @@
 
 - Go 1.21 or later
 - [just](https://github.com/casey/just) (optional, for build commands)
+- [ffmpeg](https://ffmpeg.org) (optional, for MP3 conversion)
 
 ## Installation
 
@@ -48,7 +50,7 @@ just build
 Or using go directly:
 
 ```bash
-go build -o podcastdownload main.go
+go build -o podcastdownload .
 ```
 
 ### Install globally (optional)
@@ -81,6 +83,9 @@ sudo mv podcastdownload /usr/local/bin/
 
 # Specify output directory
 ./podcastdownload -o ~/Music "the daily"
+
+# Convert to MP3 without asking (requires ffmpeg)
+./podcastdownload --mp3 "the daily"
 ```
 
 ### Using Podcast Index
@@ -204,6 +209,46 @@ Each file includes ID3 tags:
 - **Artist**: Podcast creator/network
 - **Album**: Podcast name
 
+## MP3 Conversion and Settings
+
+If [ffmpeg](https://ffmpeg.org) is installed and you select episodes that aren't MP3s, you are asked whether to convert them. Once an episode is converted, the original download is removed, unless it was already there or you choose to keep it. If a conversion fails, the original is kept.
+
+Press `s` in the search results or on an episode list to open the settings. There are two sets:
+
+- **All podcasts**: used for every podcast.
+- **This podcast**: shown next to them when you open the settings from an episode list. A setting marked `same` follows the one for all podcasts; change it to make it specific to this podcast.
+
+`Tab` switches between the two, `r` makes this podcast follow all the others again, and `Enter` saves.
+
+Settings for all podcasts are saved to `$XDG_CONFIG_HOME/podcastdownload/config.toml` (`~/.config/podcastdownload/config.toml` by default):
+
+```toml
+[mp3]
+convert = "ask"        # "ask", "always" or "never"
+files = "non-mp3"      # "non-mp3", or "all" to re-encode MP3s too
+bitrate = 128          # kbps: 64, 80, 96, 112, 128, 160, 192, 224, 256 or 320
+sample_rate = 44100    # Hz: 44100 or 48000
+channels = "stereo"    # "stereo" or "mono"
+keep_original = false
+```
+
+#### Settings for one podcast
+
+The episode list shows the options in use for that podcast. There, `c` switches conversion between ask, on and off, and `f` chooses between converting only other formats or all files, for that podcast only. Settings for one podcast are saved to `podcasts.toml` in the same folder:
+
+```toml
+[9b024349-ccf0-5f69-a609-6b82873eab3c]
+name = "Podnews Weekly"   # only a label
+convert = "always"
+files = "all"
+```
+
+Anything not listed follows the settings for all podcasts, and a podcast with nothing of its own is removed from the file. Podcasts are identified by their [`podcast:guid`](https://podcasting2.org/docs/podcast-namespace/tags/guid), or the UUID that standard derives from the feed URL if the feed has none.
+
+Saving from the app rewrites these files, without comments.
+
+Episodes whose MP3 already exists are skipped, so changed settings only apply to new downloads.
+
 ## Keyboard Controls
 
 ### Search Results Screen
@@ -214,6 +259,7 @@ Each file includes ID3 tags:
 | `↓` / `j` | Move cursor down |
 | `Enter` | Select podcast |
 | `v` | Preview podcast metadata |
+| `s` | Settings for all podcasts |
 | `q` / `Ctrl+C` | Quit |
 
 ### Episode Selection Screen
@@ -227,6 +273,9 @@ Each file includes ID3 tags:
 | `PgUp` | Page up |
 | `PgDn` | Page down |
 | `v` | Preview episode metadata |
+| `c` | MP3 conversion for this podcast: ask, on or off |
+| `f` | Files to convert for this podcast: only non-MP3, or all |
+| `s` | Settings for all podcasts and for this one |
 | `Enter` | Start downloading selected |
 | `Esc` / `b` | Go back to search results |
 | `q` / `Ctrl+C` | Quit |
@@ -266,13 +315,15 @@ Or use `just --list` to see all available commands.
 | [Bubbles](https://github.com/charmbracelet/bubbles) | Progress bar, spinner components |
 | [gofeed](https://github.com/mmcdole/gofeed) | RSS/Atom feed parsing |
 | [id3v2](https://github.com/bogem/id3v2) | MP3 ID3 tag writing |
+| [toml](https://github.com/BurntSushi/toml) | Settings file |
 
 ## How It Works
 
 1. **Search/Lookup**: Uses Apple's iTunes Search API or Podcast Index API to find podcasts
 2. **Feed Parsing**: Fetches and parses the podcast's RSS feed using gofeed
-3. **Download**: Downloads MP3 files from the enclosure URLs in the RSS feed
-4. **Tagging**: Writes ID3v2 tags to each downloaded file
+3. **Download**: Downloads audio files from the enclosure URLs in the RSS feed
+4. **Conversion**: Optionally converts them to MP3 with ffmpeg
+5. **Tagging**: Writes ID3v2 tags to each MP3
 
 ### Search Providers
 
