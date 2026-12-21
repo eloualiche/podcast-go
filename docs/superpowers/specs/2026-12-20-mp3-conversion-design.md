@@ -37,5 +37,10 @@ route (no solid AAC decoder and MP3 encoder) and a wrapper script (not in the TU
 `PODCASTINDEX_API_KEY` and `_SECRET`, if both are set, come first, and
 `Ctrl+E` saves them. The keys are never shown.
 
+**Small additions.** Without a query, the app opens a search box; `/` searches
+again from the results, the error and the done screens. `e` on the settings
+screen opens the active column's file in `$VISUAL`, `$EDITOR` or `vi`, then
+reloads it, keeping the settings in use if the file has a mistake.
+
 **Out of scope.** The GUI, and tag clean-up of MP3s that are not converted
 (pending a test on the headphones).

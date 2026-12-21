@@ -1,7 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -211,6 +216,8 @@ func (m model) handleSettingsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m = m.stepSetting(1)
 	case "p":
 		return m.openKeys()
+	case "e":
+		return m.editFile()
 	case "tab", "shift+tab":
 		if m.settingsHasPodcast() {
 			m.settingsForAll = !m.settingsForAll
@@ -306,6 +313,85 @@ func (m model) viewSettings() string {
 	if m.settingsHasPodcast() {
 		help += "tab all/this podcast • r reset this podcast\n  "
 	}
-	b.WriteString(helpStyle.Render("\n\n  " + help + "enter save • esc/b discard • q quit"))
+	b.WriteString(helpStyle.Render("\n\n  " + help + "e edit file • enter save • esc/b discard • q quit"))
 	return b.String()
+}
+
+// editorDoneMsg is sent when the editor exits
+type editorDoneMsg struct{ err error }
+
+// editorCommand opens path in $VISUAL or $EDITOR, else vi
+func editorCommand(path string) *exec.Cmd {
+	editor := os.Getenv("VISUAL")
+	if editor == "" {
+		editor = os.Getenv("EDITOR")
+	}
+	args := strings.Fields(editor)
+	if len(args) == 0 {
+		args = []string{"vi"}
+	}
+	return exec.Command(args[0], append(args[1:], path)...)
+}
+
+// editFile opens the file of the column being edited in the user's editor
+func (m model) editFile() (tea.Model, tea.Cmd) {
+	if m.settingsAll != m.cfg.MP3 || (m.settingsHasPodcast() && m.settingsOne() != m.mp3()) {
+		m.saveError = "Save (enter) or discard (esc) your changes before editing the file"
+		return m, nil
+	}
+	path := m.configPath
+	if !m.settingsForAll {
+		path = m.podcastsPath
+	}
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		// Start the file with something to edit
+		if path == m.configPath {
+			err = config.Save(path, m.cfg)
+		} else {
+			err = writeNewFile(path, podcastsTemplate(m.podcastInfo.GUID, m.podcastInfo.Name))
+		}
+		if err != nil {
+			m.saveError = fmt.Sprintf("Could not create %s: %v", path, err)
+			return m, nil
+		}
+	}
+	m.editing, m.saveError = path, ""
+	return m, tea.ExecProcess(editorCommand(path), func(err error) tea.Msg { return editorDoneMsg{err} })
+}
+
+// podcastsTemplate starts a podcasts.toml, with the current podcast commented out
+func podcastsTemplate(guid, name string) string {
+	return fmt.Sprintf(`# Settings for single podcasts, by podcast UUID. Anything not listed follows
+# config.toml. Settings: convert, files, bitrate, sample_rate, channels,
+# keep_original. Saving from the app removes these comments.
+#
+# [%s]
+# name = %q
+# convert = "always"
+`, guid, name)
+}
+
+func writeNewFile(path, content string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+// reloadAfterEditing reads the settings files again. If they have a mistake,
+// the settings in use stay as they were.
+func (m model) reloadAfterEditing(editorErr error) model {
+	if editorErr != nil {
+		m.saveError = fmt.Sprintf("Could not run the editor (set $VISUAL or $EDITOR): %v", editorErr)
+		return m
+	}
+	cfg, err := config.Load(m.configPath)
+	podcasts, err2 := config.LoadPodcasts(m.podcastsPath)
+	if err = errors.Join(err, err2); err != nil {
+		m.saveError = fmt.Sprintf("%v\nnot applied: press e to fix it, or the app won't start next time", err)
+		return m
+	}
+	m.cfg, m.podcasts, m.saveError = cfg, podcasts, ""
+	m.settingsAll, m.settingsPodcasts = cfg.MP3, podcasts
+	return m
 }

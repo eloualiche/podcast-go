@@ -72,6 +72,9 @@ sudo mv podcastdownload /usr/local/bin/
 ### Basic Commands
 
 ```bash
+# Open a search box
+./podcastdownload
+
 # Search for a podcast by name (uses Apple Podcasts by default)
 ./podcastdownload "the daily"
 
@@ -247,7 +250,7 @@ files = "all"
 
 Anything not listed follows the settings for all podcasts, and a podcast with nothing of its own is removed from the file. Podcasts are identified by their [`podcast:guid`](https://podcasting2.org/docs/podcast-namespace/tags/guid), or the UUID that standard derives from the feed URL if the feed has none.
 
-Saving from the app rewrites these files, without comments.
+Press `e` on the settings screen to open the file for the column you are on in your editor (`$VISUAL`, else `$EDITOR`, else `vi`). It is read again when the editor closes; if it has a mistake, the app says so and keeps the previous settings. Saving from the app rewrites these files, without comments.
 
 Episodes whose MP3 already exists are skipped, so changed settings only apply to new downloads.
 
@@ -261,6 +264,7 @@ Episodes whose MP3 already exists are skipped, so changed settings only apply to
 | `↓` / `j` | Move cursor down |
 | `Enter` | Select podcast |
 | `v` | Preview podcast metadata |
+| `/` | New search |
 | `s` | Settings for all podcasts |
 | `q` / `Ctrl+C` | Quit |
 

@@ -152,6 +152,7 @@ const (
 	stateConvertPrompt
 	stateSettings
 	stateKeys
+	stateSearchInput
 	stateDownloading
 	stateDone
 	stateError
@@ -208,6 +209,10 @@ type model struct {
 	keyFocus        int
 	keysError       string
 	keysReturn      state
+	editing         string // file open in the editor
+
+	searchInput  textinput.Model
+	searchReturn state // stateSearchInput when opened at startup
 }
 
 // Messages
@@ -246,8 +251,6 @@ func initialModel(input string, baseDir string, provider SearchProvider) model {
 
 	p := progress.New(progress.WithDefaultGradient())
 
-	isID := podcast.IsPodcastID(input)
-
 	m := model{
 		state:          stateLoading,
 		spinner:        s,
@@ -258,17 +261,30 @@ func initialModel(input string, baseDir string, provider SearchProvider) model {
 		cfg:            config.Default(),
 	}
 
-	if isID {
+	if input == "" {
+		m.state, m.searchReturn = stateSearchInput, stateSearchInput
+		m.searchInput = newSearchInput()
+		return m
+	}
+	return m.prepareSearch(input)
+}
+
+// prepareSearch sets up a lookup of a podcast ID or a search for a name
+func (m model) prepareSearch(input string) model {
+	m.state = stateLoading
+	m.podcastID, m.searchQuery, m.searchWarning = "", "", ""
+	m.searchResults = nil
+	if podcast.IsPodcastID(input) {
 		m.podcastID = input
 		m.loadingMsg = "Looking up podcast..."
 	} else {
 		m.searchQuery = input
-		m.searchBoth = provider == ProviderApple && hasPodcastIndexCredentials()
-		m.searchedWith = searchedWith(provider, m.searchBoth)
+		m.searchBoth = m.searchProvider == ProviderApple && hasPodcastIndexCredentials()
+		m.searchedWith = searchedWith(m.searchProvider, m.searchBoth)
 		providerName := "Apple Podcasts"
 		if m.searchBoth {
 			providerName = "Apple + Podcast Index"
-		} else if provider == ProviderPodcastIndex {
+		} else if m.searchProvider == ProviderPodcastIndex {
 			providerName = "Podcast Index"
 		}
 		m.loadingMsg = fmt.Sprintf("Searching %s...", providerName)
@@ -278,25 +294,23 @@ func initialModel(input string, baseDir string, provider SearchProvider) model {
 }
 
 func (m model) Init() tea.Cmd {
-	if m.searchQuery != "" {
-		var searchCmd tea.Cmd
-		// If credentials are available and no specific provider was forced, search both
-		if m.searchBoth {
-			searchCmd = searchBoth(m.searchQuery)
-		} else if m.searchProvider == ProviderPodcastIndex {
-			searchCmd = searchPodcastIndex(m.searchQuery)
-		} else {
-			searchCmd = searchPodcasts(m.searchQuery)
-		}
-		return tea.Batch(
-			m.spinner.Tick,
-			searchCmd,
-		)
+	if m.state == stateSearchInput {
+		return textinput.Blink
 	}
-	return tea.Batch(
-		m.spinner.Tick,
-		loadPodcast(m.podcastID),
-	)
+	return tea.Batch(m.spinner.Tick, m.searchCmd())
+}
+
+// searchCmd runs the search or lookup set up by prepareSearch
+func (m model) searchCmd() tea.Cmd {
+	switch {
+	case m.searchQuery == "":
+		return loadPodcast(m.podcastID)
+	case m.searchBoth:
+		return searchBoth(m.searchQuery)
+	case m.searchProvider == ProviderPodcastIndex:
+		return searchPodcastIndex(m.searchQuery)
+	}
+	return searchPodcasts(m.searchQuery)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -329,6 +343,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleSettingsKeys(msg)
 		case stateKeys:
 			return m.handleKeysKeys(msg)
+		case stateSearchInput:
+			return m.handleSearchInputKeys(msg)
 		case stateDownloading:
 			if msg.String() == "esc" || msg.String() == "b" {
 				// Stop the download and go back to episode selection
@@ -348,11 +364,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.String() == "q" || msg.String() == "ctrl+c" || msg.String() == "enter" {
 				return m, tea.Quit
 			}
+			if msg.String() == "/" {
+				return m.openSearch()
+			}
 		default:
 			if msg.String() == "ctrl+c" || msg.String() == "q" {
 				return m, tea.Quit
 			}
 		}
+
+	case editorDoneMsg:
+		return m.reloadAfterEditing(msg.err), nil
 
 	case tea.WindowSizeMsg:
 		m.windowHeight = msg.Height
@@ -480,6 +502,9 @@ func (m model) handleSearchResultsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "s":
 		return m.openSettings(), nil
+
+	case "/":
+		return m.openSearch()
 	}
 
 	return m, nil
@@ -503,8 +528,8 @@ func (m model) handleSelectionKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.offset = 0
 			return m, nil
 		}
-		// If no search results (direct podcast ID), quit
-		return m, tea.Quit
+		// Looked up by ID: search for another podcast
+		return m.openSearch()
 
 	case "up", "k":
 		if m.cursor > 0 {
@@ -638,6 +663,8 @@ func (m model) View() string {
 		return m.viewSettings()
 	case stateKeys:
 		return m.viewKeys()
+	case stateSearchInput:
+		return m.viewSearchInput()
 	case stateDownloading:
 		return m.viewDownloading()
 	case stateDone:
@@ -716,7 +743,7 @@ func (m model) viewSearchResults() string {
 	}
 
 	// Help
-	b.WriteString(helpStyle.Render("\n\n  ↑/↓ navigate • enter select • v preview • s settings • q quit"))
+	b.WriteString(helpStyle.Render("\n\n  ↑/↓ navigate • enter select • v preview • / search • s settings • q quit"))
 
 	return b.String()
 }
@@ -935,7 +962,7 @@ func (m model) viewDone() string {
 		b.WriteString(dimStyle.Render(fmt.Sprintf("  • %s\n", filepath.Base(f))))
 	}
 
-	b.WriteString(helpStyle.Render("\n  Press enter or q to exit"))
+	b.WriteString(helpStyle.Render("\n  / search again • enter or q to exit"))
 
 	return b.String()
 }
@@ -944,7 +971,7 @@ func (m model) viewError() string {
 	return fmt.Sprintf("\n%s\n\n  %s\n\n%s",
 		errorStyle.Render("Error"),
 		m.errorMsg,
-		helpStyle.Render("  Press q to exit"),
+		helpStyle.Render("  / search again • q to exit"),
 	)
 }
 
@@ -1422,7 +1449,8 @@ func main() {
 
 	// Custom usage message
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [flags] <podcast_id_or_search_query>\n\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s [flags] [podcast_id_or_search_query]\n\n", os.Args[0])
+		fmt.Fprint(os.Stderr, "Without a query, a search box opens.\n\n")
 		fmt.Fprintln(os.Stderr, "Flags:")
 		flag.PrintDefaults()
 		fmt.Fprintln(os.Stderr, "\nExamples:")
@@ -1448,13 +1476,8 @@ func main() {
 	}
 
 	// Check if we have arguments left after parsing flags (the search query)
-	if flag.NArg() < 1 {
-		flag.Usage()
-		os.Exit(1)
-	}
-
-	// Join remaining arguments to form the search query
-	input := strings.Join(flag.Args(), " ")
+	// The search query; without one, the app opens a search box
+	input := strings.TrimSpace(strings.Join(flag.Args(), " "))
 
 	configPath, err := config.Path()
 	var creds config.Credentials
