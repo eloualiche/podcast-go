@@ -99,7 +99,7 @@ func SavePodcast(path, guid, name string, mp3, defaults MP3) (Podcasts, error) {
 		return nil, err
 	}
 	podcasts = podcasts.With(guid, name, mp3, defaults)
-	if err := writeTOML(path, podcasts); err != nil {
+	if err := writeTOML(path, podcasts, 0o644); err != nil {
 		return nil, err
 	}
 	return podcasts, nil

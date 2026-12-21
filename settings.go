@@ -209,6 +209,8 @@ func (m model) handleSettingsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m = m.stepSetting(-1)
 	case "right", "l", " ":
 		m = m.stepSetting(1)
+	case "p":
+		return m.openKeys()
 	case "tab", "shift+tab":
 		if m.settingsHasPodcast() {
 			m.settingsForAll = !m.settingsForAll
@@ -298,6 +300,7 @@ func (m model) viewSettings() string {
 	if m.saveError != "" {
 		b.WriteString("\n\n  " + errorStyle.Render(m.saveError))
 	}
+	b.WriteString("\n\n  " + normalStyle.Render(keysStatus()))
 
 	help := "↑/↓ navigate • ←/→ change • "
 	if m.settingsHasPodcast() {

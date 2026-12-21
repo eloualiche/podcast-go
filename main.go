@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 	"github.com/bogem/id3v2"
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mmcdole/gofeed"
@@ -149,6 +151,7 @@ const (
 	statePreviewEpisode
 	stateConvertPrompt
 	stateSettings
+	stateKeys
 	stateDownloading
 	stateDone
 	stateError
@@ -161,6 +164,8 @@ type model struct {
 	searchQuery    string
 	searchResults  []SearchResult
 	searchWarning  string
+	searchBoth     bool   // search Apple and Podcast Index together
+	searchedWith   string // directories searched, and which keys were used
 	podcastInfo    PodcastInfo
 	episodes       []Episode
 	cursor         int
@@ -197,6 +202,12 @@ type model struct {
 	settingsForAll   bool // editing the settings for all podcasts
 	settingsCursor   int
 	settingsReturn   state // screen to go back to
+
+	credentialsPath string
+	keyInputs       [2]textinput.Model // Podcast Index key and secret
+	keyFocus        int
+	keysError       string
+	keysReturn      state
 }
 
 // Messages
@@ -252,13 +263,13 @@ func initialModel(input string, baseDir string, provider SearchProvider) model {
 		m.loadingMsg = "Looking up podcast..."
 	} else {
 		m.searchQuery = input
-		var providerName string
-		if provider == ProviderPodcastIndex {
-			providerName = "Podcast Index"
-		} else if hasPodcastIndexCredentials() {
+		m.searchBoth = provider == ProviderApple && hasPodcastIndexCredentials()
+		m.searchedWith = searchedWith(provider, m.searchBoth)
+		providerName := "Apple Podcasts"
+		if m.searchBoth {
 			providerName = "Apple + Podcast Index"
-		} else {
-			providerName = "Apple Podcasts"
+		} else if provider == ProviderPodcastIndex {
+			providerName = "Podcast Index"
 		}
 		m.loadingMsg = fmt.Sprintf("Searching %s...", providerName)
 	}
@@ -270,7 +281,7 @@ func (m model) Init() tea.Cmd {
 	if m.searchQuery != "" {
 		var searchCmd tea.Cmd
 		// If credentials are available and no specific provider was forced, search both
-		if hasPodcastIndexCredentials() && m.searchProvider == ProviderApple {
+		if m.searchBoth {
 			searchCmd = searchBoth(m.searchQuery)
 		} else if m.searchProvider == ProviderPodcastIndex {
 			searchCmd = searchPodcastIndex(m.searchQuery)
@@ -316,6 +327,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleConvertPromptKeys(msg)
 		case stateSettings:
 			return m.handleSettingsKeys(msg)
+		case stateKeys:
+			return m.handleKeysKeys(msg)
 		case stateDownloading:
 			if msg.String() == "esc" || msg.String() == "b" {
 				// Stop the download and go back to episode selection
@@ -623,6 +636,8 @@ func (m model) View() string {
 		return m.viewConvertPrompt()
 	case stateSettings:
 		return m.viewSettings()
+	case stateKeys:
+		return m.viewKeys()
 	case stateDownloading:
 		return m.viewDownloading()
 	case stateDone:
@@ -644,7 +659,7 @@ func (m model) viewSearchResults() string {
 	b.WriteString("\n")
 	b.WriteString(titleStyle.Render(fmt.Sprintf("Search Results: \"%s\"", m.searchQuery)))
 	b.WriteString("\n")
-	b.WriteString(subtitleStyle.Render(fmt.Sprintf("Found %d podcasts", len(m.searchResults))))
+	b.WriteString(subtitleStyle.Render(fmt.Sprintf("Found %d podcasts in %s", len(m.searchResults), m.searchedWith)))
 	if m.searchWarning != "" {
 		b.WriteString("\n")
 		b.WriteString(errorStyle.Render(m.searchWarning))
@@ -678,7 +693,14 @@ func (m model) viewSearchResults() string {
 		artist := result.Artist
 		artist = podcast.Truncate(artist, 25)
 
-		line := fmt.Sprintf("%s%-50s  %s", cursor, name, dimStyle.Render(artist))
+		line := fmt.Sprintf("%s%-50s  %s", cursor, name, dimStyle.Render(fmt.Sprintf("%-25s", artist)))
+		if m.searchBoth {
+			tag := "Apple"
+			if result.Source == ProviderPodcastIndex {
+				tag = "Index"
+			}
+			line += "  " + dimStyle.Render(tag)
+		}
 
 		if i == m.cursor {
 			b.WriteString(selectedStyle.Render(line))
@@ -1091,11 +1113,11 @@ func searchPodcasts(query string) tea.Cmd {
 // searchPodcastIndex searches using Podcast Index API
 func searchPodcastIndex(query string) tea.Cmd {
 	return func() tea.Msg {
-		apiKey := strings.TrimSpace(os.Getenv("PODCASTINDEX_API_KEY"))
-		apiSecret := strings.TrimSpace(os.Getenv("PODCASTINDEX_API_SECRET"))
+		keys, _ := podcastIndexKeys()
+		apiKey, apiSecret := keys.Key, keys.Secret
 
 		if apiKey == "" || apiSecret == "" {
-			return errorMsg{err: fmt.Errorf("Podcast Index API credentials not set.\nSet PODCASTINDEX_API_KEY and PODCASTINDEX_API_SECRET environment variables.\nGet free API keys at: https://api.podcastindex.org")}
+			return errorMsg{err: fmt.Errorf("Podcast Index API keys not set.\nSave them on the settings screen (s, then p, from a list of results),\nor set PODCASTINDEX_API_KEY and PODCASTINDEX_API_SECRET.\nGet free API keys at: https://api.podcastindex.org")}
 		}
 
 		// Build authentication headers (hash = sha1(apiKey + apiSecret + unixTime))
@@ -1129,7 +1151,7 @@ func searchPodcastIndex(query string) tea.Cmd {
 
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(resp.Body)
-			return errorMsg{err: fmt.Errorf("Podcast Index API error (%d): %s", resp.StatusCode, string(body))}
+			return errorMsg{err: podcastIndexStatusError(resp.StatusCode, body)}
 		}
 
 		var result podcastIndexResponse
@@ -1155,13 +1177,6 @@ func searchPodcastIndex(query string) tea.Cmd {
 
 		return searchResultsMsg{results: results}
 	}
-}
-
-// hasPodcastIndexCredentials checks if Podcast Index API credentials are set
-func hasPodcastIndexCredentials() bool {
-	apiKey := strings.TrimSpace(os.Getenv("PODCASTINDEX_API_KEY"))
-	apiSecret := strings.TrimSpace(os.Getenv("PODCASTINDEX_API_SECRET"))
-	return apiKey != "" && apiSecret != ""
 }
 
 // searchAppleResults performs Apple search and returns results directly (for use in combined search)
@@ -1196,8 +1211,8 @@ func searchAppleResults(query string) ([]SearchResult, error) {
 
 // searchPodcastIndexResults performs Podcast Index search and returns results directly (for use in combined search)
 func searchPodcastIndexResults(query string) ([]SearchResult, error) {
-	apiKey := strings.TrimSpace(os.Getenv("PODCASTINDEX_API_KEY"))
-	apiSecret := strings.TrimSpace(os.Getenv("PODCASTINDEX_API_SECRET"))
+	keys, _ := podcastIndexKeys()
+	apiKey, apiSecret := keys.Key, keys.Secret
 
 	apiHeaderTime := strconv.FormatInt(time.Now().Unix(), 10)
 	hashInput := apiKey + apiSecret + apiHeaderTime
@@ -1227,7 +1242,7 @@ func searchPodcastIndexResults(query string) ([]SearchResult, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("API error (%d): %s", resp.StatusCode, string(body))
+		return nil, podcastIndexStatusError(resp.StatusCode, body)
 	}
 
 	var result podcastIndexResponse
@@ -1303,6 +1318,9 @@ func combineSearchResults(appleResults []SearchResult, appleErr error, piResults
 		warning = fmt.Sprintf("Apple search failed: %v", appleErr)
 	} else if piErr != nil {
 		warning = fmt.Sprintf("Podcast Index search failed: %v", piErr)
+		if errors.As(piErr, new(keysRejectedError)) {
+			warning = piErr.Error()
+		}
 	}
 
 	return searchResultsMsg{results: combined, warning: warning}
@@ -1413,9 +1431,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  podcastdownload --index podcastindex \"france inter\"")
 		fmt.Fprintln(os.Stderr, "  podcastdownload --mp3 \"esprit public\"")
 		fmt.Fprintln(os.Stderr, "\nPodcast Index:")
-		fmt.Fprintln(os.Stderr, "  To use Podcast Index, set these environment variables:")
+		fmt.Fprintln(os.Stderr, "  Save your API keys on the settings screen (s, then p), or set:")
 		fmt.Fprintln(os.Stderr, "    PODCASTINDEX_API_KEY=your_key")
 		fmt.Fprintln(os.Stderr, "    PODCASTINDEX_API_SECRET=your_secret")
+		fmt.Fprintln(os.Stderr, "  The environment variables come first.")
 		fmt.Fprintln(os.Stderr, "  Get free API keys at: https://api.podcastindex.org")
 	}
 
@@ -1437,12 +1456,22 @@ func main() {
 	// Join remaining arguments to form the search query
 	input := strings.Join(flag.Args(), " ")
 
+	configPath, err := config.Path()
+	var creds config.Credentials
+	credentialsPath := filepath.Join(filepath.Dir(configPath), "credentials.toml")
+	if err == nil {
+		creds, err = config.LoadCredentials(credentialsPath)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error reading settings: %v\n", err)
+		os.Exit(1)
+	}
+	setPodcastIndexKeys(resolvePodcastIndexKeys(creds.PodcastIndex))
+
 	m := initialModel(input, *baseDir, provider)
 	m.forceConvert = *mp3Flag
-	m.configPath, err = config.Path()
-	if err == nil {
-		m.cfg, err = config.Load(m.configPath)
-	}
+	m.configPath, m.credentialsPath = configPath, credentialsPath
+	m.cfg, err = config.Load(m.configPath)
 	if err == nil {
 		m.podcastsPath = filepath.Join(filepath.Dir(m.configPath), "podcasts.toml")
 		m.podcasts, err = config.LoadPodcasts(m.podcastsPath)

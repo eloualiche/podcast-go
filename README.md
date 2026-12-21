@@ -96,7 +96,17 @@ Some podcasts (like Radio France, many European podcasts) are not indexed by App
 
 1. Get free API credentials at https://api.podcastindex.org (instant, no approval needed)
 
-2. Set environment variables (**use single quotes** to preserve special characters):
+2. Save them in the app: press `s` on a list of search results or episodes, then `p`. Paste the key, press `Tab`, paste the secret and press `Enter`. They are hidden as you type, and saved to `credentials.toml` next to the other settings (`~/.config/podcastdownload/credentials.toml` by default), readable only by you:
+
+```toml
+[podcast_index]
+api_key = "your_api_key"
+api_secret = "your_api_secret"
+```
+
+The keys are kept apart from `config.toml` so that file can be shared or kept in a dotfiles repository.
+
+Or set environment variables instead (**use single quotes** to preserve special characters). If both are set, they take precedence over the saved keys, and `Ctrl+E` on the key screen saves them to `credentials.toml`:
 
 ```bash
 export PODCASTINDEX_API_KEY='your_api_key'
@@ -104,14 +114,6 @@ export PODCASTINDEX_API_SECRET='your_api_secret'
 ```
 
 > **Important**: Many API secrets contain `$` characters. Using double quotes will cause the shell to interpret `$` as a variable, breaking authentication. Always use single quotes.
-
-3. Add to your shell profile (`~/.bashrc`, `~/.zshrc`, etc.) to persist:
-
-```bash
-# Podcast Index API credentials
-export PODCASTINDEX_API_KEY='your_api_key'
-export PODCASTINDEX_API_SECRET='your_api_secret'
-```
 
 #### Usage
 

@@ -32,5 +32,10 @@ route (no solid AAC decoder and MP3 encoder) and a wrapper script (not in the TU
   An invalid file is reported at startup and never overwritten. Saving rewrites
   the file, so hand-written comments are lost.
 
+**Podcast Index keys.** Saved from the settings screen (`p`, input hidden) to
+`credentials.toml`, mode 0600, apart from `config.toml`, which may be shared.
+`PODCASTINDEX_API_KEY` and `_SECRET`, if both are set, come first, and
+`Ctrl+E` saves them. The keys are never shown.
+
 **Out of scope.** The GUI, and tag clean-up of MP3s that are not converted
 (pending a test on the headphones).

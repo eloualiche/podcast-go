@@ -122,10 +122,11 @@ func check[T comparable](key string, value T, allowed []T) error {
 
 // Save writes the config file, creating its folder if needed
 func Save(path string, cfg Config) error {
-	return writeTOML(path, cfg)
+	return writeTOML(path, cfg, 0o644)
 }
 
-func writeTOML(path string, v any) error {
+// writeTOML replaces the file, which ends up with the given permissions
+func writeTOML(path string, v any, perm os.FileMode) error {
 	// Write through a symlink, as used by dotfile managers
 	if target, err := filepath.EvalSymlinks(path); err == nil {
 		path = target
@@ -138,7 +139,8 @@ func writeTOML(path string, v any) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	os.Remove(tmp) // a leftover would keep its permissions
+	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
